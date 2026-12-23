@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="section_extra_keys">扩展按键工具栏</string>
+    <string name="section_custom_layout">自定义扩展按键布局</string>
     <string name="settings_short_label">Settings</string>
 
     <!-- Titles / section headers -->

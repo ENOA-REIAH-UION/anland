@@ -71,6 +71,9 @@ public class SettingsActivity extends Activity {
     private static final String KEY_OPLUS_REFRESH_RATE_LOCK =
             OplusRefreshRateLease.KEY_ENABLED;
     private static final String KEY_KEYBOARD_FLOATING = "keyboard_floating";
+    private static final String KEY_EXTRA_KEYS_ENABLED = "extra_keys_bar";
+    private static final String KEY_AUTO_SHOW_EXTRA_KEYS = "auto_show_extra_keys";
+    private static final String KEY_EXTRA_KEYS_LAYOUT = "extra_keys_layout";
     private static final String KEY_LANDSCAPE_SPLIT_ARC =
             VirtualKeyboardView.KEY_LANDSCAPE_SPLIT_ARC;
     private static final String KEY_KEYBOARD_HANDEDNESS =
@@ -148,6 +151,7 @@ public class SettingsActivity extends Activity {
     // Custom extra-keys layout editor (JSON), and the SAF file-picker request code.
     private static final int REQ_EXPORT_HUD_LAYOUT = 2002;
     private static final int REQ_IMPORT_HUD_LAYOUT = 2003;
+    private static final int REQ_PICK_EXTRA_KEYS_LAYOUT = 2004;
     private String pendingHudExport;
 
     @Override
@@ -344,6 +348,7 @@ public class SettingsActivity extends Activity {
         currentPage = Page.KEYBOARD;
         LinearLayout root = newPage(R.string.cat_keyboard_title);
         buildVirtualKeyboardSection(root);
+        buildExtraKeysSettingsSection(root);
         buildAccessibilitySection(root);
         setContent(root);
     }
@@ -814,12 +819,120 @@ public class SettingsActivity extends Activity {
     // Keyboard & Keys page sections
     // ============================================================
 
+    /** Termux-style extra-keys preferences, matching anland-termux's settings surface. */
+    private void buildExtraKeysSettingsSection(LinearLayout root) {
+        addSectionHeader(root, R.string.section_extra_keys, dp(16));
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+
+        Switch enabled = new Switch(this);
+        enabled.setText("扩展按键工具栏");
+        enabled.setTextSize(14);
+        enabled.setChecked(prefs.getBoolean(KEY_EXTRA_KEYS_ENABLED, false));
+        enabled.setOnCheckedChangeListener((button, checked) ->
+                prefs.edit().putBoolean(KEY_EXTRA_KEYS_ENABLED, checked).apply());
+        root.addView(enabled);
+
+        TextView enabledHint = new TextView(this);
+        enabledHint.setText("在桌面底部显示 ESC、TAB、CTRL、ALT、方向键等常用按键。");
+        enabledHint.setTextSize(12);
+        enabledHint.setTextColor(Color.GRAY);
+        enabledHint.setPadding(0, dp(2), 0, dp(8));
+        root.addView(enabledHint);
+
+        Switch autoShow = new Switch(this);
+        autoShow.setText("随软键盘自动显示扩展按键");
+        autoShow.setTextSize(14);
+        autoShow.setChecked(prefs.getBoolean(KEY_AUTO_SHOW_EXTRA_KEYS, true));
+        autoShow.setOnCheckedChangeListener((button, checked) ->
+                prefs.edit().putBoolean(KEY_AUTO_SHOW_EXTRA_KEYS, checked).apply());
+        root.addView(autoShow);
+
+        TextView autoHint = new TextView(this);
+        autoHint.setText("开启后，扩展按键栏会随系统软键盘显示和隐藏；关闭后由扩展按键栏设置独立控制显示。");
+        autoHint.setTextSize(12);
+        autoHint.setTextColor(Color.GRAY);
+        autoHint.setPadding(0, dp(2), 0, dp(12));
+        root.addView(autoHint);
+
+        addSectionHeader(root, R.string.section_custom_layout, dp(8));
+        EditText layout = new EditText(this);
+        layout.setGravity(Gravity.TOP | Gravity.START);
+        layout.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        layout.setSingleLine(false);
+        layout.setMinLines(7);
+        layout.setMaxLines(12);
+        layout.setTextSize(12);
+        layout.setTypeface(Typeface.MONOSPACE);
+        String defaultJson = ExtraKeysBar.defaultLayoutJson();
+        layout.setText(prefs.getString(KEY_EXTRA_KEYS_LAYOUT, "").isEmpty()
+                ? defaultJson : prefs.getString(KEY_EXTRA_KEYS_LAYOUT, defaultJson));
+        root.addView(layout, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView status = new TextView(this);
+        status.setTextSize(12);
+        status.setPadding(0, dp(4), 0, dp(8));
+        Runnable updateStatus = () -> {
+            String value = layout.getText().toString().trim();
+            String error = value.isEmpty() ? null : ExtraKeysBar.validateLayout(value);
+            status.setText(value.isEmpty() ? "使用内置默认布局" : error == null
+                    ? "✓ 布局有效" : "✗ " + error);
+            status.setTextColor(value.isEmpty() || error == null ? Color.GRAY : Color.RED);
+        };
+        layout.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int st, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int st, int before, int count) {
+                prefs.edit().putString(KEY_EXTRA_KEYS_LAYOUT, s.toString()).apply();
+                updateStatus.run();
+            }
+            @Override public void afterTextChanged(Editable e) {}
+        });
+        updateStatus.run();
+        root.addView(status);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button loadDefault = new Button(this);
+        loadDefault.setText("恢复默认模板");
+        loadDefault.setOnClickListener(v -> {
+            layout.setText(defaultJson);
+            prefs.edit().putString(KEY_EXTRA_KEYS_LAYOUT, defaultJson).apply();
+        });
+        actions.addView(loadDefault, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button loadFile = new Button(this);
+        loadFile.setText("从文件加载");
+        loadFile.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/json", "text/plain"});
+            try { startActivityForResult(intent, REQ_PICK_EXTRA_KEYS_LAYOUT); }
+            catch (android.content.ActivityNotFoundException e) {
+                Toast.makeText(this, R.string.toast_no_picker, Toast.LENGTH_SHORT).show();
+            }
+        });
+        actions.addView(loadFile, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(actions);
+
+        TextView hint = new TextView(this);
+        hint.setText("自定义布局使用 JSON 格式。修改后立即保存，返回桌面视图后生效；无效配置会回退到默认布局。");
+        hint.setTextSize(12);
+        hint.setTextColor(Color.GRAY);
+        root.addView(hint);
+
+
+    }
+
     private void buildVirtualKeyboardSection(LinearLayout root) {
         addSectionHeader(root, R.string.section_virtual_keyboard, 0);
         // Constructing the row appends it to `root`.
         new KeyBinding(root, false, R.string.bind_key_button);
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+
         Switch splitKeyboardSwitch = new Switch(this);
         splitKeyboardSwitch.setText(R.string.landscape_split_keyboard);
         splitKeyboardSwitch.setTextSize(14);
@@ -2211,7 +2324,22 @@ public class SettingsActivity extends Activity {
         if (resultCode != RESULT_OK || data == null) return;
         Uri uri = data.getData();
         if (uri == null) return;
-        if (requestCode == REQ_EXPORT_HUD_LAYOUT) {
+        if (requestCode == REQ_PICK_EXTRA_KEYS_LAYOUT) {
+            String text = readTextFromUri(uri);
+            if (text == null) {
+                Toast.makeText(this, R.string.toast_read_failed, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String error = ExtraKeysBar.validateLayout(text);
+            if (error != null) {
+                Toast.makeText(this, "布局文件无效：" + error, Toast.LENGTH_LONG).show();
+                return;
+            }
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                    .putString(KEY_EXTRA_KEYS_LAYOUT, text).apply();
+            Toast.makeText(this, "已加载工具栏布局", Toast.LENGTH_SHORT).show();
+            showKeyboardPage();
+        } else if (requestCode == REQ_EXPORT_HUD_LAYOUT) {
             if (pendingHudExport == null) {
                 Toast.makeText(this, R.string.hud_export_failed, Toast.LENGTH_SHORT).show();
             } else {

@@ -215,8 +215,14 @@ public class MainActivity extends Activity
     // System soft-keyboard bridge: hidden input, text forwarding and toggle.
     private SystemIME systemIme;
     private int mImeBottom = 0;   // last IME bottom inset
+    private static final String KEY_EXTRA_KEYS_ENABLED = "extra_keys_bar";
+    private static final String KEY_AUTO_SHOW_EXTRA_KEYS = "auto_show_extra_keys";
+    private static final String KEY_EXTRA_KEYS_LAYOUT = "extra_keys_layout";
+    private ExtraKeysBar extraKeysBar;
+    private int mBarHeight = 0;
+    private String mAppliedLayoutJson = "";
     private HudOverlayView mHudOverlay;
-    private FrameLayout mRoot;    // content root, host of the HUD overlay
+    private FrameLayout mRoot;    // content root, host of desktop overlays
     // Pointer ids of the grabbed evdev stream that belong to the HUD or the
     // floating keyboard rather than to the desktop.
     private final java.util.HashSet<Integer> grabbedOverlayPointers = new java.util.HashSet<>();
@@ -1315,6 +1321,9 @@ public class MainActivity extends Activity
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.NO_GRAVITY
         ));
+        // Termux-style bottom extra-keys toolbar. It is a separate layer from
+        // the legacy thumb wings and sends input through the existing Native API.
+        buildExtraKeysBar();
         // Reposition the virtual keyboard when the root layout size changes
         // (e.g. freeform / small-window mode resize).
         root.addOnLayoutChangeListener((v, left, top, right, bottom,
@@ -2338,13 +2347,19 @@ public class MainActivity extends Activity
         // Re-check accessibility service state on resume
         KeyInterceptor.recheck();
 
-        // If the user edited the layout JSON in Settings, rebuild the bar so the
-        // change takes effect on return to the desktop.
+        // Rebuild the toolbar when its JSON layout changes in Settings.
+        String layoutJson = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(KEY_EXTRA_KEYS_LAYOUT, "");
+        if (!layoutJson.equals(mAppliedLayoutJson))
+            rebuildExtraKeysBar();
 
         // Pick up a Keyboard-floating toggle made in Settings: update the bar's
         // backdrop and re-run the layout so the surface margin tracks the new mode.
         mKeyboardFloating = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getBoolean(KEY_KEYBOARD_FLOATING, false);
+        if (extraKeysBar != null)
+            extraKeysBar.setFloating(mKeyboardFloating);
+        setExtraKeysBarVisible(shouldShowExtraKeysBar(systemIme.isImeVisible()));
         refreshHudOverlay();
         if (virtualKeyboardView != null) {
             virtualKeyboardView.refreshKeyboardPreferences();
@@ -2417,6 +2432,8 @@ public class MainActivity extends Activity
 
     @Override
     protected void onPause() {
+        if (extraKeysBar != null)
+            extraKeysBar.reset();
         super.onPause();
         Log.i(TAG, "onPause: releasing immersive input");
         mResumed = false;
@@ -2722,7 +2739,11 @@ public class MainActivity extends Activity
     // Floating mode: the soft keyboard overlays the display, so the surface
     // keeps its full size (target 0). Default mode: shrink it above the IME.
     private void relayout() {
-        int target = mKeyboardFloating ? 0 : mImeBottom;
+        boolean barVisible = extraKeysBar != null
+                && extraKeysBar.getVisibility() == View.VISIBLE;
+        int target = mKeyboardFloating ? 0 : mImeBottom + (barVisible ? mBarHeight : 0);
+        if (extraKeysBar != null)
+            extraKeysBar.setTranslationY(-mImeBottom);
 
         FrameLayout.LayoutParams lp =
             (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
@@ -2792,6 +2813,80 @@ public class MainActivity extends Activity
         surfaceOffsetX = (parentW - surfaceW) / 2f;
         surfaceOffsetY = (parentH - surfaceH) / 2f;
         surfaceScale = (float) surfaceW / customScreenWidth;
+    }
+
+    // ---- Termux-style extra-keys toolbar ----
+
+    private boolean shouldShowExtraKeysBar(boolean imeVisible) {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        if (!prefs.getBoolean(KEY_EXTRA_KEYS_ENABLED, false))
+            return false;
+        return !prefs.getBoolean(KEY_AUTO_SHOW_EXTRA_KEYS, true) || imeVisible;
+    }
+
+    private void syncExtraKeysBarWithIme(boolean imeVisible) {
+        if (getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_SHOW_EXTRA_KEYS, true))
+            setExtraKeysBarVisible(imeVisible
+                    && getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                            .getBoolean(KEY_EXTRA_KEYS_ENABLED, false));
+    }
+
+    private void setExtraKeysBarVisible(boolean visible) {
+        if (extraKeysBar == null) return;
+        boolean enabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(KEY_EXTRA_KEYS_ENABLED, false);
+        visible = visible && enabled;
+        boolean wasVisible = extraKeysBar.getVisibility() == View.VISIBLE;
+        if (wasVisible == visible) return;
+        extraKeysBar.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (!visible) extraKeysBar.reset();
+        relayout();
+    }
+
+    private void buildExtraKeysBar() {
+        if (mRoot == null) return;
+        extraKeysBar = new ExtraKeysBar(this, new ExtraKeysBar.Sender() {
+            @Override public void key(int action, int evdev) {
+                if (mNative != null) mNative.sendKey(action, evdev);
+            }
+            @Override public void text(String text) {
+                if (mNative != null && text != null && !text.isEmpty())
+                    mNative.sendTextInput(text.getBytes(StandardCharsets.UTF_8));
+            }
+            @Override public void toggleKeyboard() {
+                if (systemIme != null) systemIme.toggleSystemKeyboard();
+            }
+            @Override public void toggleVirtualKeyboard() {
+                MainActivity.this.toggleVirtualKeyboard();
+            }
+            @Override public void openSettings() {
+                startActivity(new Intent(MainActivity.this, SettingsActivity.class));
+            }
+        });
+        mBarHeight = Math.round(37.5f * getResources().getDisplayMetrics().density
+                * extraKeysBar.getRowCount());
+        if ((mBarHeight & 1) != 0) mBarHeight++;
+        extraKeysBar.setFloating(mKeyboardFloating);
+        extraKeysBar.setVisibility(View.GONE);
+        mRoot.addView(extraKeysBar, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, mBarHeight, Gravity.BOTTOM));
+        extraKeysBar.bringToFront();
+        mAppliedLayoutJson = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getString(KEY_EXTRA_KEYS_LAYOUT, "");
+        relayout();
+    }
+
+    private void rebuildExtraKeysBar() {
+        if (mRoot == null) return;
+        if (extraKeysBar != null) {
+            extraKeysBar.reset();
+            mRoot.removeView(extraKeysBar);
+        }
+        buildExtraKeysBar();
+        setExtraKeysBarVisible(shouldShowExtraKeysBar(systemIme != null
+                && systemIme.isImeVisible()));
+        relayout();
     }
 
     private void toggleVirtualKeyboard() {
@@ -2880,6 +2975,7 @@ public class MainActivity extends Activity
     // callback may not fire, so re-focus the surface here.
     @Override
     public void onImeVisibilityChanged(boolean visible) {
+        syncExtraKeysBarWithIme(visible);
         if (!visible && surfaceView != null) {
             surfaceView.requestFocus();
             if (mRoot != null)
