@@ -37,6 +37,7 @@ import android.view.SurfaceView;
 import android.view.TextureView;
 import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
@@ -71,7 +72,7 @@ public class MainActivity extends Activity
     private int customScreenHeight = 0;
     private int viewWidth = 0;
     private int viewHeight = 0;
-    private static final long RECONNECT_DEBOUNCE_MS = 350L;
+    private static final long RECONNECT_DEBOUNCE_MS = 80L;
     private static final long RECONNECT_COOLDOWN_MS = 1200L;
     private Runnable pendingReconnect;
     private long lastReconnectTimeMs;
@@ -1366,9 +1367,46 @@ public class MainActivity extends Activity
                 if (focused == systemIme.getInputView() || getCurrentFocus() == null)
                     surfaceView.requestFocus();
             }
+            syncExtraKeysBarWithIme(insets.isVisible(WindowInsets.Type.ime()));
             applyImeInset(insets);
             return v.onApplyWindowInsets(insets);
         });
+        // Track the IME animation itself, not just its final inset dispatch.
+        // This keeps the desktop surface and the toolbar in step with the
+        // continuously changing content bounds instead of stretching the old
+        // buffer until a later layout pass.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            root.setWindowInsetsAnimationCallback(
+                    new WindowInsetsAnimation.Callback(
+                            WindowInsetsAnimation.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                @Override
+                public WindowInsets onProgress(WindowInsets insets,
+                        java.util.List<WindowInsetsAnimation> runningAnimations) {
+                    syncExtraKeysBarWithIme(insets.isVisible(WindowInsets.Type.ime()));
+                    applyImeInset(insets);
+                    return insets;
+                }
+
+                @Override
+                public void onEnd(WindowInsetsAnimation animation) {
+                    super.onEnd(animation);
+                    // Let the final layout reach SurfaceView before syncing the
+                    // native producer to its definitive pixel dimensions.
+                    root.post(() -> {
+                        WindowInsets finalInsets = root.getRootWindowInsets();
+                        if (finalInsets != null) {
+                            syncExtraKeysBarWithIme(
+                                    finalInsets.isVisible(WindowInsets.Type.ime()));
+                            applyImeInset(finalInsets);
+                        }
+                        syncScreenSizeToSurface();
+                        if (surfaceReady && mNative != null
+                                && (viewWidth != connectedW || viewHeight != connectedH))
+                            scheduleReconnect();
+                    });
+                }
+            });
+        }
 
         setupFullscreen();
         setupCursorHiding();
@@ -2634,7 +2672,9 @@ public class MainActivity extends Activity
         updateTouchpadBounds(null);
         if (mRoot != null) {
             mRoot.post(this::syncPointerCapture);
-            mRoot.postDelayed(this::syncScreenSizeToSurface, 500L);
+            // SurfaceView reports its final dimensions after the window layout.
+            // The reconnect is debounced briefly to collapse animation frames.
+            mRoot.post(this::syncScreenSizeToSurface);
         }
     }
 
@@ -2679,7 +2719,7 @@ public class MainActivity extends Activity
                     positionVirtualKeyboard();
                 }
             });
-            mRoot.postDelayed(this::syncScreenSizeToSurface, 400L);
+            mRoot.post(this::syncScreenSizeToSurface);
         } else {
             relayout();
         }
