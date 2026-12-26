@@ -2,10 +2,12 @@ package com.anland.consumer;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -26,7 +28,7 @@ import java.util.Map;
 /**
  * Self-contained Termux-style bottom extra-keys bar. Built on the framework
  * GridLayout (no androidx). Replicates Termux's operational behaviour:
- *   - modifier keys (CTRL/ALT/SHIFT) toggle active on tap, lock on long-press;
+ *   - modifier keys (CTRL/ALT/SHIFT/SUPER) toggle active on tap, lock on long-press;
  *   - directional / editing keys auto-repeat while held;
  *   - keys with a popup fire the popup key on swipe-up.
  *
@@ -34,7 +36,7 @@ import java.util.Map;
  * MainActivity's native methods directly. Ordinary keys are sent as evdev
  * scancodes (down+up); text keys ('/', '-', '|') are sent as UTF-8 text.
  */
-public class ExtraKeysBar extends GridLayout {
+public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.IModifierProvider {
 
     /** Bridge to the host: native key/text injection, IME toggle and settings. */
     public interface Sender {
@@ -43,18 +45,19 @@ public class ExtraKeysBar extends GridLayout {
         void toggleKeyboard();          // toggle the system IME (soft keyboard)
         void toggleVirtualKeyboard();   // toggle the floating virtual keyboard
         void openSettings();
+        default void consumeExternalModifiers() {}
     }
 
     // evdev keycodes (linux/input-event-codes.h)
     private static final int EV_ESC = 1, EV_TAB = 15, EV_DELETE = 111;
     private static final int EV_HOME = 102, EV_END = 107, EV_PAGEUP = 104, EV_PAGEDOWN = 109;
     private static final int EV_UP = 103, EV_DOWN = 108, EV_LEFT = 105, EV_RIGHT = 106;
-    private static final int EV_LEFTCTRL = 29, EV_LEFTSHIFT = 42, EV_LEFTALT = 56;
+    private static final int EV_LEFTCTRL = 29, EV_LEFTSHIFT = 42, EV_LEFTALT = 56, EV_LEFTMETA = 125;
 
     private static final int TEXT_COLOR = 0xFFFFFFFF;
-    private static final int ACTIVE_TEXT_COLOR = 0xFF80DEEA;
+    private static final int ACTIVE_TEXT_COLOR = 0xFFF38BA8;
     private static final int BG_COLOR = 0x00000000;
-    private static final int ACTIVE_BG_COLOR = 0xFF7F7F7F;
+    private static final int ACTIVE_BG_COLOR = 0xFF555555;
 
     // Bar backdrop: nearly opaque in the default (display-resizing) mode; more
     // translucent in floating mode so the desktop shows through behind the keys.
@@ -108,14 +111,16 @@ public class ExtraKeysBar extends GridLayout {
         "      {\"label\":\"⌨\",    \"type\":\"keyboard\", \"popup\":{\"label\":\"VK\",\"type\":\"vkeyboard\"}}\n" +
         "    ],\n" +
         "    [\n" +
-        "      {\"label\":\"TAB\",  \"type\":\"key\",      \"code\":15},\n" +
-        "      {\"label\":\"CTRL\", \"type\":\"modifier\", \"code\":29},\n" +
-        "      {\"label\":\"ALT\",  \"type\":\"modifier\", \"code\":56},\n" +
-        "      {\"label\":\"←\",    \"type\":\"key\",      \"code\":105, \"repeat\":true},\n" +
-        "      {\"label\":\"↓\",    \"type\":\"key\",      \"code\":108, \"repeat\":true},\n" +
-        "      {\"label\":\"→\",    \"type\":\"key\",      \"code\":106, \"repeat\":true},\n" +
-        "      {\"label\":\"PGDN\", \"type\":\"key\",      \"code\":109, \"repeat\":true},\n" +
-        "      {\"label\":\"⚙\",    \"type\":\"settings\"}\n" +
+        "      {\"label\":\"TAB\",   \"type\":\"key\",      \"code\":15},\n" +
+        "      {\"label\":\"CTRL\",  \"type\":\"modifier\", \"code\":29},\n" +
+        "      {\"label\":\"ALT\",   \"type\":\"modifier\", \"code\":56},\n" +
+        "      {\"label\":\"SHIFT\", \"type\":\"modifier\", \"code\":42},\n" +
+        "      {\"label\":\"SUPER\", \"type\":\"modifier\", \"code\":125},\n" +
+        "      {\"label\":\"←\",     \"type\":\"key\",      \"code\":105, \"repeat\":true},\n" +
+        "      {\"label\":\"↓\",     \"type\":\"key\",      \"code\":108, \"repeat\":true},\n" +
+        "      {\"label\":\"→\",     \"type\":\"key\",      \"code\":106, \"repeat\":true},\n" +
+        "      {\"label\":\"PGDN\",  \"type\":\"key\",      \"code\":109, \"repeat\":true},\n" +
+        "      {\"label\":\"⚙\",     \"type\":\"settings\"}\n" +
         "    ]\n" +
         "  ]\n" +
         "}\n";
@@ -152,16 +157,22 @@ public class ExtraKeysBar extends GridLayout {
     private static final class ModState {
         boolean active;
         boolean locked;
-        int evdev;      // scancode emitted while this modifier is held
+        boolean externalActive;
+        final int evdev;
         final List<Button> buttons = new ArrayList<>();
+
+        ModState(int evdev) { this.evdev = evdev; }
+        boolean isHighlighted() { return active || externalActive; }
     }
 
     private final Sender mSender;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final long mLongPressTimeout = ViewConfiguration.getLongPressTimeout();
+    private final KeyCharacterMap mVirtualKcm =
+            KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
 
-    // modifier name ("CTRL"/"ALT"/"SHIFT") -> state
-    private final Map<String, ModState> mModifiers = new LinkedHashMap<>();
+    // Evdev code -> state; labels are presentation only.
+    private final Map<Integer, ModState> mModifiers = new LinkedHashMap<>();
 
     private PopupWindow mPopupWindow;
 
@@ -249,6 +260,8 @@ public class ExtraKeysBar extends GridLayout {
                 Key.key("TAB", EV_TAB),
                 Key.mod("CTRL", EV_LEFTCTRL),
                 Key.mod("ALT", EV_LEFTALT),
+                Key.mod("SHIFT", EV_LEFTSHIFT),
+                Key.mod("SUPER", EV_LEFTMETA),
                 Key.rep("←", EV_LEFT),
                 Key.rep("↓", EV_DOWN),
                 Key.rep("→", EV_RIGHT),
@@ -309,13 +322,13 @@ public class ExtraKeysBar extends GridLayout {
                 button.setBackgroundColor(BG_COLOR);
 
                 if (key.type == TYPE_MODIFIER) {
-                    ModState state = mModifiers.get(key.display);
+                    ModState state = mModifiers.get(key.evdev);
                     if (state == null) {
-                        state = new ModState();
-                        state.evdev = key.evdev;
-                        mModifiers.put(key.display, state);
+                        state = new ModState(key.evdev);
+                        mModifiers.put(key.evdev, state);
                     }
                     state.buttons.add(button);
+                    updateModifierAppearance(state);
                 }
 
                 GridLayout.LayoutParams param = new GridLayout.LayoutParams();
@@ -334,48 +347,48 @@ public class ExtraKeysBar extends GridLayout {
 
     private void attachListeners(final Button button, final Key key) {
         button.setOnClickListener(v -> onKeyClick(key));
-
         button.setOnTouchListener((v, event) -> {
-            switch (event.getAction()) {
+            switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    button.setBackgroundColor(ACTIVE_BG_COLOR);
+                    button.setBackground(new ColorDrawable(ACTIVE_BG_COLOR));
                     startScheduled(button, key);
                     return true;
-
                 case MotionEvent.ACTION_MOVE:
                     if (key.popup != null) {
                         if (mPopupWindow == null && event.getY() < 0) {
                             stopScheduled();
-                            button.setBackgroundColor(BG_COLOR);
+                            button.setBackground(new ColorDrawable(BG_COLOR));
                             showPopup(button, key.popup);
-                        }
-                        if (mPopupWindow != null && event.getY() > 0) {
-                            button.setBackgroundColor(ACTIVE_BG_COLOR);
+                        } else if (mPopupWindow != null && event.getY() >= 0) {
+                            button.setBackground(new ColorDrawable(ACTIVE_BG_COLOR));
                             dismissPopup();
                         }
                     }
                     return true;
-
                 case MotionEvent.ACTION_CANCEL:
-                    button.setBackgroundColor(BG_COLOR);
+                    button.setBackground(new ColorDrawable(BG_COLOR));
+                    dismissPopup();
                     stopScheduled();
+                    mLongHoldFired = false;
                     return true;
-
-                case MotionEvent.ACTION_UP:
-                    button.setBackgroundColor(BG_COLOR);
+                case MotionEvent.ACTION_UP: {
+                    button.setBackground(new ColorDrawable(BG_COLOR));
                     boolean repeated = mRepeatActive;
+                    boolean longPressed = mLongHoldFired;
                     stopScheduled();
                     if (mPopupWindow != null) {
                         Key popup = key.popup;
                         dismissPopup();
-                        if (popup != null)
-                            onKeyClick(popup);
-                    } else if (!repeated && !mLongHoldFired) {
+                        if (popup != null) onKeyClick(popup);
+                    } else if (!repeated && !longPressed) {
                         button.performClick();
                     }
+                    mLongHoldFired = false;
+                    return true;
+                }
+                default:
                     return true;
             }
-            return false;
         });
     }
 
@@ -393,10 +406,10 @@ public class ExtraKeysBar extends GridLayout {
                 mSender.openSettings();
                 return;
             case TYPE_MODIFIER:
-                toggleModifier(key.display);
+                toggleModifier(key.evdev);
                 return;
             case TYPE_TEXT:
-                sendWithModifiers(() -> mSender.text(key.text));
+                sendTextKey(key.text);
                 return;
             case TYPE_KEY:
             default:
@@ -407,39 +420,75 @@ public class ExtraKeysBar extends GridLayout {
         }
     }
 
-    /** Wrap a key emission with currently-active modifier down/up, then clear unlocked ones. */
+    private void sendTextKey(String text) {
+        if (!hasActiveModifier() || text == null || text.length() != 1) {
+            mSender.text(text);
+            return;
+        }
+        KeyEvent[] events = mVirtualKcm.getEvents(text.toCharArray());
+        // Only use the key path when the character is exactly one unmodified
+        // physical key. Shifted/synthetic sequences stay on the text path.
+        if (events != null && events.length == 2
+                && events[0].getAction() == KeyEvent.ACTION_DOWN
+                && events[1].getAction() == KeyEvent.ACTION_UP
+                && events[0].getKeyCode() == events[1].getKeyCode()) {
+            int evdev = KeyCodeMapper.getScanCode(events[0].getKeyCode());
+            if (evdev > 0) {
+                sendWithModifiers(() -> {
+                    mSender.key(0, evdev);
+                    mSender.key(1, evdev);
+                });
+                return;
+            }
+        }
+        // Preserve text entry for characters that have no single-key mapping.
+        mSender.text(text);
+    }
+
+    /** Emit one atomic key chord and consume one-shot modifiers. */
     private void sendWithModifiers(Runnable emit) {
         List<ModState> held = new ArrayList<>();
-        for (ModState m : mModifiers.values())
-            if (m.active) held.add(m);
+        boolean hasExternalModifiers = false;
+        for (ModState state : mModifiers.values()) {
+            if (state.active || state.externalActive) held.add(state);
+            hasExternalModifiers |= state.externalActive;
+        }
 
-        for (ModState m : held) mSender.key(0, modEvdev(m));
-        emit.run();
-        for (int i = held.size() - 1; i >= 0; i--) mSender.key(1, modEvdev(held.get(i)));
-
-        // Auto-release modifiers that aren't locked.
-        for (ModState m : held) {
-            if (!m.locked)
-                setModifierActive(m, false);
+        try {
+            for (ModState state : held) mSender.key(0, state.evdev);
+            emit.run();
+        } finally {
+            for (int i = held.size() - 1; i >= 0; i--)
+                mSender.key(1, held.get(i).evdev);
+            for (ModState state : held)
+                if (state.active && !state.locked) setModifierActive(state, false);
+            if (hasExternalModifiers) mSender.consumeExternalModifiers();
         }
     }
 
-    private int modEvdev(ModState state) {
-        return state.evdev;
-    }
-
-    private void toggleModifier(String name) {
-        ModState state = mModifiers.get(name);
+    private void toggleModifier(int evdev) {
+        ModState state = mModifiers.get(evdev);
         if (state == null) return;
         setModifierActive(state, !state.active);
-        if (!state.active) state.locked = false;
     }
 
     private void setModifierActive(ModState state, boolean active) {
         state.active = active;
         if (!active) state.locked = false;
-        for (Button b : state.buttons)
-            b.setTextColor(active ? ACTIVE_TEXT_COLOR : TEXT_COLOR);
+        updateModifierAppearance(state);
+    }
+
+    private void updateModifierAppearance(ModState state) {
+        int color = state.isHighlighted() ? ACTIVE_TEXT_COLOR : TEXT_COLOR;
+        for (Button button : state.buttons) button.setTextColor(color);
+    }
+
+    /** Mirror modifier state owned by the HUD for consistent toolbar feedback. */
+    public void setExternalModifierActive(int evdev, boolean active) {
+        ModState state = mModifiers.get(evdev);
+        if (state == null) return;
+        state.externalActive = active;
+        updateModifierAppearance(state);
     }
 
     // ------- long press / repeat scheduling -------
@@ -465,11 +514,11 @@ public class ExtraKeysBar extends GridLayout {
             mHandler.postDelayed(mRepeatRunnable, mLongPressTimeout);
         } else if (key.type == TYPE_MODIFIER) {
             mLongHoldRunnable = () -> {
-                ModState state = mModifiers.get(key.display);
+                ModState state = mModifiers.get(key.evdev);
                 if (state == null) return;
-                // Lock and toggle active (Termux semantics).
-                setModifierActive(state, !state.active);
-                state.locked = state.active;
+                // A long press always leaves the modifier active and locked.
+                setModifierActive(state, true);
+                state.locked = true;
                 mLongHoldFired = true;
             };
             mHandler.postDelayed(mLongHoldRunnable, mLongPressTimeout);
@@ -514,18 +563,15 @@ public class ExtraKeysBar extends GridLayout {
         }
     }
 
-    /** True if any modifier (CTRL/ALT/SHIFT) is currently active. */
+    /** True if any toolbar modifier is latched or locked. */
+    @Override
     public boolean hasActiveModifier() {
-        for (ModState m : mModifiers.values())
-            if (m.active) return true;
+        for (ModState state : mModifiers.values())
+            if (state.active || state.externalActive) return true;
         return false;
     }
 
-    /**
-     * Send an evdev key wrapped by the currently-active modifiers, then clear the
-     * unlocked ones. Used to combine a soft-keyboard character with a held bar
-     * modifier (e.g. bar CTRL + IME 'c' -> Ctrl+C).
-     */
+    @Override
     public void sendKeyComboFromExternal(int evdev) {
         sendWithModifiers(() -> {
             mSender.key(0, evdev);
@@ -534,10 +580,13 @@ public class ExtraKeysBar extends GridLayout {
     }
 
     /** Release any held modifiers (e.g. when the bar is hidden). */
+    @Override
     public void reset() {
         stopScheduled();
         dismissPopup();
-        for (ModState m : mModifiers.values())
-            setModifierActive(m, false);
+        for (ModState state : mModifiers.values()) {
+            setModifierActive(state, false);
+            state.externalActive = false;
+        }
     }
 }

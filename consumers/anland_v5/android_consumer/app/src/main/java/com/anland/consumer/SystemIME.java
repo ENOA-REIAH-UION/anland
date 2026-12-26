@@ -182,7 +182,8 @@ public final class SystemIME {
         KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
 
     /*
-     * If a latched modifier (CTRL/ALT/SHIFT) is active on the HUD overlay, take
+     * If a latched modifier (CTRL/ALT/SHIFT/SUPER) is active on the HUD or
+     * extra-keys toolbar, take
      * the first key-mappable character of `s` and send it as a modifier combo
      * (e.g. Ctrl+C) through the overlay, which also clears the unlocked
      * modifiers. Returns true if the input was consumed this way, false to fall

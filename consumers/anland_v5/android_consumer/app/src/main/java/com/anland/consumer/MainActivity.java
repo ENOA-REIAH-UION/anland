@@ -1332,6 +1332,11 @@ public class MainActivity extends Activity
         // Termux-style bottom extra-keys toolbar. It is a separate layer from
         // the legacy thumb wings and sends input through the existing Native API.
         buildExtraKeysBar();
+        mHudOverlay.setModifierStateListener((evdev, active) -> {
+            if (extraKeysBar != null)
+                extraKeysBar.setExternalModifierActive(evdev, active);
+        });
+        syncHudModifierHighlights();
         // Reposition the virtual keyboard when the root layout size changes
         // (e.g. freeform / small-window mode resize).
         root.addOnLayoutChangeListener((v, left, top, right, bottom,
@@ -2939,6 +2944,13 @@ public class MainActivity extends Activity
         relayout();
     }
 
+    private void syncHudModifierHighlights() {
+        if (mHudOverlay == null || extraKeysBar == null) return;
+        int[] modifiers = {29, 56, 42, 125}; // Ctrl, Alt, Shift, Super (evdev)
+        for (int evdev : modifiers)
+            extraKeysBar.setExternalModifierActive(evdev, mHudOverlay.isModifierActive(evdev));
+    }
+
     private void buildExtraKeysBar() {
         if (mRoot == null) return;
         extraKeysBar = new ExtraKeysBar(this, new ExtraKeysBar.Sender() {
@@ -2958,6 +2970,9 @@ public class MainActivity extends Activity
             @Override public void openSettings() {
                 startActivity(new Intent(MainActivity.this, SettingsActivity.class));
             }
+            @Override public void consumeExternalModifiers() {
+                if (mHudOverlay != null) mHudOverlay.consumeOneShotModifiers();
+            }
         });
         mBarHeight = Math.round(37.5f * getResources().getDisplayMetrics().density
                 * extraKeysBar.getRowCount());
@@ -2969,6 +2984,7 @@ public class MainActivity extends Activity
         extraKeysBar.bringToFront();
         mAppliedLayoutJson = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getString(KEY_EXTRA_KEYS_LAYOUT, "");
+        syncHudModifierHighlights();
         relayout();
     }
 
@@ -3063,6 +3079,8 @@ public class MainActivity extends Activity
 
     @Override
     public com.anland.consumer.hud.IModifierProvider getModifierProvider() {
+        if (extraKeysBar != null && extraKeysBar.hasActiveModifier())
+            return extraKeysBar;
         return mHudOverlay;
     }
 

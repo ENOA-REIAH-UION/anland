@@ -38,6 +38,10 @@ import java.util.Map;
  */
 public final class HudOverlayView extends FrameLayout implements IModifierProvider {
 
+    public interface ModifierStateListener {
+        void onModifierStateChanged(int evdev, boolean active);
+    }
+
     public interface HudHost {
         void sendKey(int action, int evdevCode); // 0=down, 1=up
         void sendTextInput(byte[] utf8);
@@ -174,6 +178,20 @@ public final class HudOverlayView extends FrameLayout implements IModifierProvid
         int evdev;
     }
     private final Map<Integer, ModState> mModifiers = new LinkedHashMap<>();
+    private ModifierStateListener mModifierStateListener;
+
+    public void setModifierStateListener(ModifierStateListener listener) {
+        mModifierStateListener = listener;
+        if (listener != null) {
+            for (ModState state : mModifiers.values())
+                listener.onModifierStateChanged(state.evdev, state.active);
+        }
+    }
+
+    public boolean isModifierActive(int evdev) {
+        ModState state = mModifiers.get(evdev);
+        return state != null && state.active;
+    }
 
     /**
      * Action dispatch shared by plain key widgets and by the keys inside a
@@ -1534,8 +1552,15 @@ public final class HudOverlayView extends FrameLayout implements IModifierProvid
             if (m.active && mHost != null) mHost.sendKey(1, m.evdev);
             m.active = false;
             m.locked = false;
+            notifyModifierState(m);
         }
         if (mProjecting && mLayer == LAYER_PROJECTION) refreshProjectionHighlights();
+    }
+
+    /** Consume latched (one-shot) modifiers after another input surface emits a chord. */
+    public void consumeOneShotModifiers() {
+        for (ModState state : mModifiers.values())
+            if (state.active && !state.locked) setModifierActive(state, false);
     }
 
     private void toggleModifier(int evdev) {
@@ -1552,7 +1577,13 @@ public final class HudOverlayView extends FrameLayout implements IModifierProvid
     private void setModifierActive(ModState state, boolean active) {
         state.active = active;
         if (!active) state.locked = false;
+        notifyModifierState(state);
         if (mProjecting && mLayer == LAYER_PROJECTION) refreshProjectionHighlights();
+    }
+
+    private void notifyModifierState(ModState state) {
+        if (mModifierStateListener != null)
+            mModifierStateListener.onModifierStateChanged(state.evdev, state.active);
     }
 
     private void sendWithModifiers(Runnable emit) {
