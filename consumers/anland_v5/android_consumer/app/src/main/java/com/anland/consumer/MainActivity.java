@@ -11,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Insets;
 import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.hardware.input.InputManager;
@@ -68,6 +69,8 @@ public class MainActivity extends Activity
     // System-clipboard bridge; also the target for the native clipboard callbacks.
     private Clipboard clipboard;
     private static final String PREFS_NAME = "anland_settings";
+    static final String KEY_SHOW_STATUS_BAR = "show_status_bar";
+    static final String KEY_SHOW_NAVIGATION_BAR = "show_navigation_bar";
     private int customScreenWidth = 0;
     private int customScreenHeight = 0;
     private int viewWidth = 0;
@@ -215,7 +218,10 @@ public class MainActivity extends Activity
     private float surfaceScale = 1f;
     // System soft-keyboard bridge: hidden input, text forwarding and toggle.
     private SystemIME systemIme;
-    private int mImeBottom = 0;   // last IME bottom inset
+    // IME overlap with the root content area. The root may already consume the
+    // navigation-bar inset as bottom padding, so that part must not be counted twice.
+    private int mImeBottom = 0;
+    private int mNavigationBarBottom = 0;
     private static final String KEY_EXTRA_KEYS_ENABLED = "extra_keys_bar";
     private static final String KEY_AUTO_SHOW_EXTRA_KEYS = "auto_show_extra_keys";
     private static final String KEY_EXTRA_KEYS_LAYOUT = "extra_keys_layout";
@@ -1238,6 +1244,7 @@ public class MainActivity extends Activity
         // 1x1 so the IME target never overlaps the surface and steals touches.
         root.addView(systemIme.getInputView(), new FrameLayout.LayoutParams(1, 1));
 
+        root.setBackgroundColor(android.graphics.Color.BLACK);
         mRoot = root;
         mKeyboardFloating = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .getBoolean(KEY_KEYBOARD_FLOATING, false);
@@ -1353,6 +1360,24 @@ public class MainActivity extends Activity
         surfaceView.getHolder().addCallback(this);
 
         root.setOnApplyWindowInsetsListener((v, insets) -> {
+            SharedPreferences barPrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            boolean showStatusBar = barPrefs.getBoolean(KEY_SHOW_STATUS_BAR, false);
+            boolean showNavigationBar = barPrefs.getBoolean(KEY_SHOW_NAVIGATION_BAR, false);
+            Insets systemInsets = insets.getInsets(WindowInsets.Type.systemBars());
+            int insetLeft = (showStatusBar || showNavigationBar) ? systemInsets.left : 0;
+            int insetTop = showStatusBar ? systemInsets.top : 0;
+            int insetRight = (showStatusBar || showNavigationBar) ? systemInsets.right : 0;
+            mNavigationBarBottom = showNavigationBar
+                    ? insets.getInsets(WindowInsets.Type.navigationBars()).bottom : 0;
+            int insetBottom = mNavigationBarBottom;
+            if (v.getPaddingLeft() != insetLeft || v.getPaddingTop() != insetTop
+                    || v.getPaddingRight() != insetRight || v.getPaddingBottom() != insetBottom) {
+                v.setPadding(insetLeft, insetTop, insetRight, insetBottom);
+                relayout();
+                if (virtualKeyboardView != null
+                        && virtualKeyboardView.getVisibility() == View.VISIBLE)
+                    positionVirtualKeyboard();
+            }
             // When the IME hides by any means (toggle, system back, or the IME's
             // own close button), release the hidden input so its focus state
             // stays in sync — otherwise reopening needs a second press.
@@ -1506,8 +1531,8 @@ public class MainActivity extends Activity
         }
         // Use the root layout's dimensions instead of DisplayMetrics so that
         // positioning is correct in freeform / small-window mode.
-        int parentW = mRoot.getWidth();
-        int parentH = mRoot.getHeight();
+        int parentW = mRoot.getWidth() - mRoot.getPaddingLeft() - mRoot.getPaddingRight();
+        int parentH = mRoot.getHeight() - mRoot.getPaddingTop() - mRoot.getPaddingBottom();
         if (parentW <= 0 || parentH <= 0) {
             // Root not laid out yet — retry next frame.
             if (virtualKeyboardView.getVisibility() == View.VISIBLE) {
@@ -1531,14 +1556,35 @@ public class MainActivity extends Activity
     }
 
     private void setupFullscreen() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        boolean showStatusBar = prefs.getBoolean(KEY_SHOW_STATUS_BAR, false);
+        boolean showNavigationBar = prefs.getBoolean(KEY_SHOW_NAVIGATION_BAR, false);
         WindowInsetsController ctrl = getWindow().getInsetsController();
         if (ctrl != null) {
-            ctrl.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-            ctrl.setSystemBarsBehavior(
-                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            int barsToHide = 0;
+            if (!showStatusBar) barsToHide |= WindowInsets.Type.statusBars();
+            if (!showNavigationBar) barsToHide |= WindowInsets.Type.navigationBars();
+            if (barsToHide != 0) {
+                ctrl.hide(barsToHide);
+                ctrl.setSystemBarsBehavior(
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            } else {
+                ctrl.show(WindowInsets.Type.systemBars());
+            }
+            ctrl.setSystemBarsAppearance(0,
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        }
+        getWindow().setStatusBarColor(android.graphics.Color.BLACK);
+        getWindow().setNavigationBarColor(android.graphics.Color.BLACK);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            getWindow().setStatusBarContrastEnforced(false);
+            getWindow().setNavigationBarContrastEnforced(false);
         }
         getWindow().getAttributes().layoutInDisplayCutoutMode =
             WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        if (mRoot != null)
+            mRoot.requestApplyInsets();
     }
 
     private void setupCursorHiding() {
@@ -2731,7 +2777,16 @@ public class MainActivity extends Activity
     // focused window relayouts into the upper region instead of hiding behind
     // the keyboard. Reset when the IME goes away.
     private void applyImeInset(WindowInsets insets) {
-        mImeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        SharedPreferences barPrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        boolean showNavigationBar = barPrefs.getBoolean(KEY_SHOW_NAVIGATION_BAR, false);
+        mNavigationBarBottom = showNavigationBar
+                ? insets.getInsets(WindowInsets.Type.navigationBars()).bottom : 0;
+        int imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        // The root's bottom padding has already removed the visible navigation
+        // bar from its child area. Only move/resize by the remaining distance
+        // from that content edge to the IME top; subtracting the full IME inset
+        // here leaves a navigation-bar-sized black gap above the keyboard.
+        mImeBottom = Math.max(0, imeBottom - mNavigationBarBottom);
         if (projection != null) projection.backdrop().applySystemInsets(insets);
         // The HUD is a floating layer: it deliberately does NOT follow the IME,
         // so its controls stay where the user placed them.
@@ -2825,8 +2880,8 @@ public class MainActivity extends Activity
             return;
         }
         
-        int parentW = mRoot.getWidth();
-        int parentH = mRoot.getHeight();
+        int parentW = mRoot.getWidth() - mRoot.getPaddingLeft() - mRoot.getPaddingRight();
+        int parentH = mRoot.getHeight() - mRoot.getPaddingTop() - mRoot.getPaddingBottom();
         if (parentW <= 0 || parentH <= 0) {
             return;
         }

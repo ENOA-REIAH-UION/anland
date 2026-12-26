@@ -457,4 +457,9 @@
     <string name="projection_extend_stop">停止扩展</string>
     <string name="projection_extend_failed">无法将 KWin 桌面扩展到所选显示器。</string>
     <string name="projection_open_desktop">进入 Anland 桌面</string>
+
+    <string name="system_bars_section">系统栏</string>
+    <string name="show_status_bar">内容窗口常驻显示状态栏</string>
+    <string name="show_navigation_bar">内容窗口常驻显示导航栏</string>
+    <string name="system_bars_hint">内容窗口打开时默认隐藏系统栏。启用对应选项后，该系统栏将保持显示。</string>
 </resources>

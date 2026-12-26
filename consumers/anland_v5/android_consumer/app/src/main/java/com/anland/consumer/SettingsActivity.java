@@ -199,6 +199,21 @@ public class SettingsActivity extends Activity {
         // insets ourselves, so the ScrollView can scroll the focused field above
         // the keyboard. Base padding (dp(24)) is preserved on all edges.
         getWindow().setDecorFitsSystemWindows(false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            getWindow().setStatusBarContrastEnforced(false);
+            getWindow().setNavigationBarContrastEnforced(false);
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            android.view.WindowInsetsController bars = getWindow().getInsetsController();
+            if (bars != null)
+                bars.setSystemBarsAppearance(
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+        }
         final int base = dp(24);
         content.setOnApplyWindowInsetsListener((v, insets) -> {
             Insets in = insets.getInsets(
@@ -380,7 +395,39 @@ public class SettingsActivity extends Activity {
         LinearLayout root = newPage(R.string.cat_general_title);
         buildOrientationSection(root);
         buildNotificationSection(root);
+        buildSystemBarsSection(root);
         setContent(root);
+    }
+
+    private void buildSystemBarsSection(LinearLayout root) {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        addSectionHeader(root, R.string.system_bars_section, dp(20));
+
+        Switch statusBar = new Switch(this);
+        statusBar.setText(R.string.show_status_bar);
+        statusBar.setTextSize(14);
+        statusBar.setPadding(0, dp(12), 0, 0);
+        statusBar.setChecked(prefs.getBoolean(MainActivity.KEY_SHOW_STATUS_BAR, false));
+        statusBar.setOnCheckedChangeListener((button, checked) ->
+                prefs.edit().putBoolean(MainActivity.KEY_SHOW_STATUS_BAR, checked).apply());
+        root.addView(statusBar);
+
+        Switch navigationBar = new Switch(this);
+        navigationBar.setText(R.string.show_navigation_bar);
+        navigationBar.setTextSize(14);
+        navigationBar.setPadding(0, dp(12), 0, 0);
+        navigationBar.setChecked(prefs.getBoolean(
+                MainActivity.KEY_SHOW_NAVIGATION_BAR, false));
+        navigationBar.setOnCheckedChangeListener((button, checked) ->
+                prefs.edit().putBoolean(MainActivity.KEY_SHOW_NAVIGATION_BAR, checked).apply());
+        root.addView(navigationBar);
+
+        TextView hint = new TextView(this);
+        hint.setText(R.string.system_bars_hint);
+        hint.setTextSize(12);
+        hint.setTextColor(Color.GRAY);
+        hint.setPadding(0, dp(4), 0, dp(12));
+        root.addView(hint);
     }
 
     private void showProjectionPage() {

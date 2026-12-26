@@ -475,4 +475,9 @@
     <string name="projection_extend_stop">Stop extending</string>
     <string name="projection_extend_failed">Could not extend the KWin desktop to the selected display.</string>
     <string name="projection_open_desktop">Open Anland desktop</string>
+
+    <string name="system_bars_section">System bars</string>
+    <string name="show_status_bar">Always show status bar in content windows</string>
+    <string name="show_navigation_bar">Always show navigation bar in content windows</string>
+    <string name="system_bars_hint">These bars are hidden by default when a content window opens. Enable either option to keep that bar visible.</string>
 </resources>
