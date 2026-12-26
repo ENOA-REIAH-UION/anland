@@ -1332,10 +1332,10 @@ public class MainActivity extends Activity
         // Termux-style bottom extra-keys toolbar. It is a separate layer from
         // the legacy thumb wings and sends input through the existing Native API.
         buildExtraKeysBar();
-        mHudOverlay.setModifierStateListener((evdev, active) -> {
-            if (extraKeysBar != null)
-                extraKeysBar.setExternalModifierActive(evdev, active);
-        });
+        mHudOverlay.setModifierStateListener((evdev, active) -> runOnUiThread(() -> {
+            ExtraKeysBar bar = extraKeysBar;
+            if (bar != null) bar.setExternalModifierActive(evdev, active);
+        }));
         syncHudModifierHighlights();
         // Reposition the virtual keyboard when the root layout size changes
         // (e.g. freeform / small-window mode resize).
@@ -2940,7 +2940,14 @@ public class MainActivity extends Activity
         boolean wasVisible = extraKeysBar.getVisibility() == View.VISIBLE;
         if (wasVisible == visible) return;
         extraKeysBar.setVisibility(visible ? View.VISIBLE : View.GONE);
-        if (!visible) extraKeysBar.reset();
+        if (!visible) {
+            extraKeysBar.reset();
+        } else {
+            // Visibility changes must not be the mechanism that updates the
+            // HUD mirror; explicitly reconcile state whenever the bar returns.
+            syncHudModifierHighlights();
+            extraKeysBar.invalidate();
+        }
         relayout();
     }
 
@@ -2954,9 +2961,6 @@ public class MainActivity extends Activity
     private void buildExtraKeysBar() {
         if (mRoot == null) return;
         extraKeysBar = new ExtraKeysBar(this, new ExtraKeysBar.Sender() {
-            @Override public void key(int action, int evdev) {
-                if (mNative != null) mNative.sendKey(action, evdev);
-            }
             @Override public void text(String text) {
                 if (mNative != null && text != null && !text.isEmpty())
                     mNative.sendTextInput(text.getBytes(StandardCharsets.UTF_8));
@@ -2970,8 +2974,21 @@ public class MainActivity extends Activity
             @Override public void openSettings() {
                 startActivity(new Intent(MainActivity.this, SettingsActivity.class));
             }
-            @Override public void consumeExternalModifiers() {
-                if (mHudOverlay != null) mHudOverlay.consumeOneShotModifiers();
+            @Override public boolean hasActiveModifier() {
+                return mHudOverlay != null && mHudOverlay.hasActiveModifier();
+            }
+            @Override public void toggleModifier(int evdev) {
+                if (mHudOverlay != null) mHudOverlay.toggleModifierFromExternal(evdev);
+            }
+            @Override public void lockModifier(int evdev) {
+                if (mHudOverlay != null) mHudOverlay.lockModifierFromExternal(evdev);
+            }
+            @Override public void sendKeyCombo(int evdev) {
+                if (mHudOverlay != null) mHudOverlay.sendKeyComboFromExternal(evdev);
+                else if (mNative != null) {
+                    mNative.sendKey(0, evdev);
+                    mNative.sendKey(1, evdev);
+                }
             }
         });
         mBarHeight = Math.round(37.5f * getResources().getDisplayMetrics().density
@@ -3079,8 +3096,8 @@ public class MainActivity extends Activity
 
     @Override
     public com.anland.consumer.hud.IModifierProvider getModifierProvider() {
-        if (extraKeysBar != null && extraKeysBar.hasActiveModifier())
-            return extraKeysBar;
+        // HUD owns the single modifier latch shared by the HUD, extra-keys bar,
+        // and Android IME. Never switch providers based on which surface toggled it.
         return mHudOverlay;
     }
 

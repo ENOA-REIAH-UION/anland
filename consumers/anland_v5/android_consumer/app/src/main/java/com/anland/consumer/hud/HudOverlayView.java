@@ -193,6 +193,24 @@ public final class HudOverlayView extends FrameLayout implements IModifierProvid
         return state != null && state.active;
     }
 
+    /** Toggle a modifier requested by the extra-keys toolbar. The HUD remains
+     * the sole owner so every input surface observes the same latch immediately. */
+    public void toggleModifierFromExternal(int evdev) {
+        toggleModifier(evdev);
+    }
+
+    /** Lock a modifier requested by a long press on the extra-keys toolbar. */
+    public void lockModifierFromExternal(int evdev) {
+        ModState state = mModifiers.get(evdev);
+        if (state == null) {
+            state = new ModState();
+            state.evdev = evdev;
+            mModifiers.put(evdev, state);
+        }
+        setModifierActive(state, true);
+        state.locked = true;
+    }
+
     /**
      * Action dispatch shared by plain key widgets and by the keys inside a
      * group container, so a child key behaves exactly like a free key.
@@ -1557,12 +1575,6 @@ public final class HudOverlayView extends FrameLayout implements IModifierProvid
         if (mProjecting && mLayer == LAYER_PROJECTION) refreshProjectionHighlights();
     }
 
-    /** Consume latched (one-shot) modifiers after another input surface emits a chord. */
-    public void consumeOneShotModifiers() {
-        for (ModState state : mModifiers.values())
-            if (state.active && !state.locked) setModifierActive(state, false);
-    }
-
     private void toggleModifier(int evdev) {
         ModState state = mModifiers.get(evdev);
         if (state == null) {
@@ -1591,17 +1603,19 @@ public final class HudOverlayView extends FrameLayout implements IModifierProvid
         for (ModState m : mModifiers.values())
             if (m.active) held.add(m);
 
-        for (ModState m : held) {
-            if (mHost != null) mHost.sendKey(0, m.evdev);
-        }
-        emit.run();
-        for (int i = held.size() - 1; i >= 0; i--) {
-            if (mHost != null) mHost.sendKey(1, held.get(i).evdev);
-        }
-
-        // Auto-release modifiers that aren't locked
-        for (ModState m : held) {
-            if (!m.locked) setModifierActive(m, false);
+        try {
+            for (ModState m : held) {
+                if (mHost != null) mHost.sendKey(0, m.evdev);
+            }
+            emit.run();
+        } finally {
+            for (int i = held.size() - 1; i >= 0; i--) {
+                if (mHost != null) mHost.sendKey(1, held.get(i).evdev);
+            }
+            // Auto-release one-shot modifiers even if a downstream send fails.
+            for (ModState m : held) {
+                if (!m.locked) setModifierActive(m, false);
+            }
         }
     }
 

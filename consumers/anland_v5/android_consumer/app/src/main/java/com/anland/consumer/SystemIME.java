@@ -38,8 +38,8 @@ public final class SystemIME {
     /** Callback surface SystemIME needs from its host (MainActivity). */
     public interface Host {
         /**
-         * The modifier latch that soft-keyboard text input should combine with
-         * (the HUD overlay), or null when no HUD is available.
+         * The shared modifier latch that soft-keyboard text input should combine
+         * with. The HUD owns this state for every input surface.
          */
         com.anland.consumer.hud.IModifierProvider getModifierProvider();
         /** IME shown/hidden via the toggle; host re-applies the surface layout. */

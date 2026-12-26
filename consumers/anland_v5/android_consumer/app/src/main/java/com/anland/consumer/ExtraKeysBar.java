@@ -3,6 +3,7 @@ package com.anland.consumer;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
@@ -36,16 +37,18 @@ import java.util.Map;
  * MainActivity's native methods directly. Ordinary keys are sent as evdev
  * scancodes (down+up); text keys ('/', '-', '|') are sent as UTF-8 text.
  */
-public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.IModifierProvider {
+public class ExtraKeysBar extends GridLayout {
 
     /** Bridge to the host: native key/text injection, IME toggle and settings. */
     public interface Sender {
-        void key(int action, int evdev);   // action: 0 = down, 1 = up
         void text(String s);
         void toggleKeyboard();          // toggle the system IME (soft keyboard)
         void toggleVirtualKeyboard();   // toggle the floating virtual keyboard
         void openSettings();
-        default void consumeExternalModifiers() {}
+        boolean hasActiveModifier();
+        void toggleModifier(int evdev);
+        void lockModifier(int evdev);
+        void sendKeyCombo(int evdev);
     }
 
     // evdev keycodes (linux/input-event-codes.h)
@@ -156,13 +159,10 @@ public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.
     /** Mutable modifier state shared by name. */
     private static final class ModState {
         boolean active;
-        boolean locked;
-        boolean externalActive;
         final int evdev;
         final List<Button> buttons = new ArrayList<>();
 
         ModState(int evdev) { this.evdev = evdev; }
-        boolean isHighlighted() { return active || externalActive; }
     }
 
     private final Sender mSender;
@@ -316,10 +316,15 @@ public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.
                 Key key = rows[r][c];
                 Button button = new Button(getContext(), null, android.R.attr.buttonBarButtonStyle);
                 button.setText(key.display);
-                button.setTextColor(TEXT_COLOR);
                 button.setAllCaps(true);
                 button.setPadding(0, 0, 0, 0);
-                button.setBackgroundColor(BG_COLOR);
+                button.setClickable(true);
+                button.setFocusable(false);
+                button.setStateListAnimator(null);
+                button.setBackgroundTintList(null);
+                button.setBackgroundTintMode(null);
+                button.setForeground(null);
+                button.setBackground(createPressBackground());
 
                 if (key.type == TYPE_MODIFIER) {
                     ModState state = mModifiers.get(key.evdev);
@@ -328,7 +333,9 @@ public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.
                         mModifiers.put(key.evdev, state);
                     }
                     state.buttons.add(button);
-                    updateModifierAppearance(state);
+                    button.setTextColor(state.active ? ACTIVE_TEXT_COLOR : TEXT_COLOR);
+                } else {
+                    button.setTextColor(TEXT_COLOR);
                 }
 
                 GridLayout.LayoutParams param = new GridLayout.LayoutParams();
@@ -345,47 +352,106 @@ public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.
         }
     }
 
+    private static StateListDrawable createPressBackground() {
+        StateListDrawable background = new StateListDrawable();
+        background.addState(new int[] { android.R.attr.state_pressed },
+                new ColorDrawable(ACTIVE_BG_COLOR));
+        background.addState(new int[0], new ColorDrawable(BG_COLOR));
+        return background;
+    }
+
     private void attachListeners(final Button button, final Key key) {
         button.setOnClickListener(v -> onKeyClick(key));
+
+        // Own the complete gesture stream. Mixing a partially-consuming
+        // OnTouchListener with Button.onTouchEvent can drop ACTION_UP/click
+        // dispatch when a repeat or popup path consumes only part of a gesture.
+        final int touchSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+        final boolean[] repeated = { false };
+        final boolean[] longPressed = { false };
+        final boolean[] inside = { false };
+        final Runnable[] scheduled = { null };
+
         button.setOnTouchListener((v, event) -> {
+            final float x = event.getX();
+            final float y = event.getY();
+            final boolean inBounds = x >= 0 && x < button.getWidth()
+                    && y >= 0 && y < button.getHeight();
+
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    button.setBackground(new ColorDrawable(ACTIVE_BG_COLOR));
-                    startScheduled(button, key);
-                    return true;
-                case MotionEvent.ACTION_MOVE:
-                    if (key.popup != null) {
-                        if (mPopupWindow == null && event.getY() < 0) {
-                            stopScheduled();
-                            button.setBackground(new ColorDrawable(BG_COLOR));
-                            showPopup(button, key.popup);
-                        } else if (mPopupWindow != null && event.getY() >= 0) {
-                            button.setBackground(new ColorDrawable(ACTIVE_BG_COLOR));
-                            dismissPopup();
-                        }
+                    stopScheduled();
+                    dismissPopup();
+                    repeated[0] = false;
+                    longPressed[0] = false;
+                    inside[0] = true;
+                    button.setPressed(true);
+                    if (key.repeatable) {
+                        scheduled[0] = new Runnable() {
+                            @Override public void run() {
+                                repeated[0] = true;
+                                onKeyClick(key);
+                                mHandler.postDelayed(this, REPEAT_DELAY_MS);
+                            }
+                        };
+                        mScheduledRunnable = scheduled[0];
+                        mHandler.postDelayed(scheduled[0], mLongPressTimeout);
+                    } else if (key.type == TYPE_MODIFIER) {
+                        scheduled[0] = () -> {
+                            mSender.lockModifier(key.evdev);
+                            longPressed[0] = true;
+                        };
+                        mScheduledRunnable = scheduled[0];
+                        mHandler.postDelayed(scheduled[0], mLongPressTimeout);
                     }
                     return true;
-                case MotionEvent.ACTION_CANCEL:
-                    button.setBackground(new ColorDrawable(BG_COLOR));
-                    dismissPopup();
-                    stopScheduled();
-                    mLongHoldFired = false;
+
+                case MotionEvent.ACTION_MOVE:
+                    if (key.popup != null && mPopupWindow == null && y < -touchSlop) {
+                        stopScheduled();
+                        button.setPressed(false);
+                        showPopup(button, key.popup);
+                        return true;
+                    }
+                    if (mPopupWindow != null) {
+                        if (y >= 0) {
+                            dismissPopup();
+                            inside[0] = inBounds;
+                            button.setPressed(inBounds);
+                        }
+                        return true;
+                    }
+                    inside[0] = inBounds;
+                    button.setPressed(inBounds);
                     return true;
+
                 case MotionEvent.ACTION_UP: {
-                    button.setBackground(new ColorDrawable(BG_COLOR));
-                    boolean repeated = mRepeatActive;
-                    boolean longPressed = mLongHoldFired;
+                    final boolean wasRepeated = repeated[0];
+                    final boolean wasLongPressed = longPressed[0];
                     stopScheduled();
                     if (mPopupWindow != null) {
                         Key popup = key.popup;
                         dismissPopup();
-                        if (popup != null) onKeyClick(popup);
-                    } else if (!repeated && !longPressed) {
+                        button.setPressed(false);
+                        if (popup != null && y < 0) onKeyClick(popup);
+                        return true;
+                    }
+                    button.setPressed(false);
+                    if (inside[0] && inBounds && !wasRepeated && !wasLongPressed) {
                         button.performClick();
                     }
-                    mLongHoldFired = false;
                     return true;
                 }
+
+                case MotionEvent.ACTION_CANCEL:
+                    stopScheduled();
+                    dismissPopup();
+                    button.setPressed(false);
+                    repeated[0] = false;
+                    longPressed[0] = false;
+                    inside[0] = false;
+                    return true;
+
                 default:
                     return true;
             }
@@ -413,15 +479,12 @@ public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.
                 return;
             case TYPE_KEY:
             default:
-                sendWithModifiers(() -> {
-                    mSender.key(0, key.evdev);
-                    mSender.key(1, key.evdev);
-                });
+                mSender.sendKeyCombo(key.evdev);
         }
     }
 
     private void sendTextKey(String text) {
-        if (!hasActiveModifier() || text == null || text.length() != 1) {
+        if (!mSender.hasActiveModifier() || text == null || text.length() != 1) {
             mSender.text(text);
             return;
         }
@@ -434,10 +497,7 @@ public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.
                 && events[0].getKeyCode() == events[1].getKeyCode()) {
             int evdev = KeyCodeMapper.getScanCode(events[0].getKeyCode());
             if (evdev > 0) {
-                sendWithModifiers(() -> {
-                    mSender.key(0, evdev);
-                    mSender.key(1, evdev);
-                });
+                mSender.sendKeyCombo(evdev);
                 return;
             }
         }
@@ -445,94 +505,43 @@ public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.
         mSender.text(text);
     }
 
-    /** Emit one atomic key chord and consume one-shot modifiers. */
-    private void sendWithModifiers(Runnable emit) {
-        List<ModState> held = new ArrayList<>();
-        boolean hasExternalModifiers = false;
-        for (ModState state : mModifiers.values()) {
-            if (state.active || state.externalActive) held.add(state);
-            hasExternalModifiers |= state.externalActive;
-        }
-
-        try {
-            for (ModState state : held) mSender.key(0, state.evdev);
-            emit.run();
-        } finally {
-            for (int i = held.size() - 1; i >= 0; i--)
-                mSender.key(1, held.get(i).evdev);
-            for (ModState state : held)
-                if (state.active && !state.locked) setModifierActive(state, false);
-            if (hasExternalModifiers) mSender.consumeExternalModifiers();
-        }
-    }
-
     private void toggleModifier(int evdev) {
-        ModState state = mModifiers.get(evdev);
-        if (state == null) return;
-        setModifierActive(state, !state.active);
-    }
-
-    private void setModifierActive(ModState state, boolean active) {
-        state.active = active;
-        if (!active) state.locked = false;
-        updateModifierAppearance(state);
+        mSender.toggleModifier(evdev);
     }
 
     private void updateModifierAppearance(ModState state) {
-        int color = state.isHighlighted() ? ACTIVE_TEXT_COLOR : TEXT_COLOR;
-        for (Button button : state.buttons) button.setTextColor(color);
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            post(() -> updateModifierAppearance(state));
+            return;
+        }
+        for (Button button : state.buttons) {
+            button.setTextColor(state.active ? ACTIVE_TEXT_COLOR : TEXT_COLOR);
+            button.refreshDrawableState();
+            button.invalidate();
+        }
+        postInvalidateOnAnimation();
     }
 
-    /** Mirror modifier state owned by the HUD for consistent toolbar feedback. */
+    /** Mirror the single modifier state owned by HudOverlayView. */
     public void setExternalModifierActive(int evdev, boolean active) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            post(() -> setExternalModifierActive(evdev, active));
+            return;
+        }
         ModState state = mModifiers.get(evdev);
-        if (state == null) return;
-        state.externalActive = active;
+        if (state == null || state.active == active) return;
+        state.active = active;
         updateModifierAppearance(state);
     }
 
-    // ------- long press / repeat scheduling -------
-
-    private Runnable mRepeatRunnable;
-    private Runnable mLongHoldRunnable;
-    private boolean mRepeatActive;
-    private boolean mLongHoldFired;
-
-    private void startScheduled(Button button, Key key) {
-        stopScheduled();
-        mRepeatActive = false;
-        mLongHoldFired = false;
-
-        if (key.repeatable) {
-            mRepeatRunnable = new Runnable() {
-                @Override public void run() {
-                    mRepeatActive = true;
-                    onKeyClick(key);
-                    mHandler.postDelayed(this, REPEAT_DELAY_MS);
-                }
-            };
-            mHandler.postDelayed(mRepeatRunnable, mLongPressTimeout);
-        } else if (key.type == TYPE_MODIFIER) {
-            mLongHoldRunnable = () -> {
-                ModState state = mModifiers.get(key.evdev);
-                if (state == null) return;
-                // A long press always leaves the modifier active and locked.
-                setModifierActive(state, true);
-                state.locked = true;
-                mLongHoldFired = true;
-            };
-            mHandler.postDelayed(mLongHoldRunnable, mLongPressTimeout);
-        }
-    }
+    // At most one toolbar gesture is active at a time. The touch stream itself
+    // is owned by the pressed button; this field only tracks its delayed action.
+    private Runnable mScheduledRunnable;
 
     private void stopScheduled() {
-        if (mRepeatRunnable != null) {
-            mHandler.removeCallbacks(mRepeatRunnable);
-            mRepeatRunnable = null;
-        }
-        if (mLongHoldRunnable != null) {
-            mHandler.removeCallbacks(mLongHoldRunnable);
-            mLongHoldRunnable = null;
+        if (mScheduledRunnable != null) {
+            mHandler.removeCallbacks(mScheduledRunnable);
+            mScheduledRunnable = null;
         }
     }
 
@@ -563,30 +572,10 @@ public class ExtraKeysBar extends GridLayout implements com.anland.consumer.hud.
         }
     }
 
-    /** True if any toolbar modifier is latched or locked. */
-    @Override
-    public boolean hasActiveModifier() {
-        for (ModState state : mModifiers.values())
-            if (state.active || state.externalActive) return true;
-        return false;
-    }
-
-    @Override
-    public void sendKeyComboFromExternal(int evdev) {
-        sendWithModifiers(() -> {
-            mSender.key(0, evdev);
-            mSender.key(1, evdev);
-        });
-    }
-
-    /** Release any held modifiers (e.g. when the bar is hidden). */
-    @Override
+    /** Stop transient touch/repeat state when the toolbar is hidden. */
     public void reset() {
         stopScheduled();
         dismissPopup();
-        for (ModState state : mModifiers.values()) {
-            setModifierActive(state, false);
-            state.externalActive = false;
-        }
     }
+
 }
